@@ -29,7 +29,14 @@ vi.mock("react", async (importOriginal) => ({
   useRef: (current: unknown) => ({ current }),
 }));
 
-vi.mock("../hooks/useApi", () => ({ apiBase: () => "" }));
+// Node 에는 EventSource 가 없다 — 상태 SSE effect 가 죽지 않게 가짜를 둔다(이 시험은 연결 자체를 보지 않는다).
+class FakeEventSource {
+  static CLOSED = 2;
+  readyState = 0;
+  onerror: (() => void) | null = null;
+  addEventListener() {}
+  close() {}
+}
 
 const cleanups: Array<() => void> = [];
 const anchor = { id: 0, name: "person", model: "anchor", conf: 0.5 };
@@ -85,6 +92,7 @@ function mountWithTarget(
     }
   });
   vi.stubGlobal("fetch", fetchMock);
+  vi.stubGlobal("EventSource", FakeEventSource);
   renderPage();
   for (const effect of lifecycle.effects) {
     const cleanup = effect();

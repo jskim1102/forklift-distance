@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import multiprocessing as mp
 import os
+import platform
 import queue
 import threading
 import time
@@ -141,10 +142,12 @@ class _ModelLane:
         batch_max: int,
         batch_timeout_sec: float,
         min_imgsz: int,
+        gpu=None,
     ) -> None:
         self.model_name = model_name
         self.device = device
         self._ctx = ctx
+        self._gpu = gpu
         self._batch_max = max(1, int(batch_max))
         self._batch_timeout_sec = max(0.0, float(batch_timeout_sec))
         self._min_imgsz = max(32, int(min_imgsz))
@@ -172,11 +175,18 @@ class _ModelLane:
                 self._batch_max,
                 self._batch_timeout_sec,
                 self._min_imgsz,
+                self._gpu.add(self) if self._gpu else None,
             ),
             daemon=True,
             name=f"yolo-{self.model_name.removesuffix('.pt')}",
         )
-        self._proc.start()
+        try:
+            self._proc.start()
+        except Exception:
+            if self._gpu:
+                self._gpu.discard(self)
+            self._proc = None
+            raise
         logger.info(
             "Model worker started: model=%s pid=%s device=%s batch=%d/%dms",
             self.model_name,
@@ -203,6 +213,8 @@ class _ModelLane:
             logger.warning("Model worker did not exit gracefully: %s", self.model_name)
             self._proc.terminate()
             self._proc.join(timeout=1)
+        if self._gpu:
+            self._gpu.discard(self)
         self._proc = None
 
     def is_alive(self) -> bool:
@@ -272,6 +284,11 @@ class InferenceWorker:
         )
         self.device = device or os.getenv("YOLO_DEVICE") or None
         self._ctx = mp.get_context("spawn")
+        self._gpu = None
+        if self.device != "cpu" and (platform.node().partition(".")[0] == "deepi-a6000" or os.getenv("HARNESS_PINNED_GPU")):
+            import runpy
+
+            self._gpu = runpy.run_path("/home/kim/harness/engine/host.py")["GpuPool"](self._ctx)
         self._pool_lock = threading.RLock()
         self._lanes: dict[str, _ModelLane] = {}
         self._desired_models: set[str] = {self.model_name}
@@ -297,6 +314,7 @@ class InferenceWorker:
             self._ctx,
             model_name,
             self.device,
+            gpu=self._gpu,
             batch_max=self._BATCH_MAX,
             batch_timeout_sec=self._BATCH_TIMEOUT_SEC,
             min_imgsz=config.INFERENCE_IMGSZ_STAGES[0],
@@ -635,7 +653,7 @@ class InferenceWorker:
             "enabled": self._enabled,
             "model": self.model_name,
             "conf_threshold": self.conf_threshold,
-            "device": self.device or "auto",
+            "device": (self._gpu.status if self._gpu else "") or self.device or "auto",
         }
 
 
@@ -719,8 +737,15 @@ def _model_worker_main(
     batch_max: int,
     batch_timeout_sec: float,
     min_imgsz: int,
+    gpu_uuid=None,
 ) -> None:
     """모델 하나를 로드해 source frame을 micro-batch하는 subprocess entry."""
+    if gpu_uuid is not None:
+        import runpy
+
+        if not runpy.run_path("/home/kim/harness/engine/host.py")["bind_gpu"](gpu_uuid, stop_event):
+            return
+        device_override = "cuda:0"
     import torch
 
     worker_logger = logging.getLogger(f"inference.worker.{model_name}")
@@ -735,7 +760,7 @@ def _model_worker_main(
         model = _load_model(model_name)
         model.to(device)
     except Exception as exc:
-        if device.startswith("cuda") and _is_cuda_oom(exc):
+        if gpu_uuid is None and device.startswith("cuda") and _is_cuda_oom(exc):
             worker_logger.warning("Model load CUDA OOM, CPU fallback: %s", model_name)
             torch.cuda.empty_cache()
             device = "cpu"
@@ -772,7 +797,7 @@ def _model_worker_main(
                 [request.frame for request in requests],
                 conf=conf,
                 imgsz=int(requests[0].imgsz),
-                device=device,
+                device=None if gpu_uuid is not None else device,
                 verbose=False,
             )
         except Exception as exc:
@@ -822,6 +847,9 @@ def _model_worker_main(
                     for item in retried
                 ]
 
+            if gpu_uuid is not None:
+                worker_logger.exception("CUDA OOM at minimum imgsz: %s", model_name)
+                return []
             if device.startswith("cuda"):
                 worker_logger.error(
                     "CUDA OOM at minimum imgsz=%d; model lane CPU fallback: %s",

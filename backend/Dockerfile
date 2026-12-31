@@ -1,9 +1,9 @@
 # syntax=docker/dockerfile:1.7
 # forklift-distance backend — FastAPI + homography + YOLO 추론 worker + RTSP 캡처.
-# 베이스: python:3.11-slim (Debian slim), Linux 전용.
+# 베이스: python:3.12-slim-trixie (Debian slim), Linux 전용.
 # 의존성: pip + requirements.txt (torch CUDA wheel 포함, GPU 미가용 시 CPU 폴백).
 
-FROM python:3.11-slim
+FROM python:3.12-slim-trixie
 
 # -----------------------------------------------------------------------------
 # 시스템 패키지

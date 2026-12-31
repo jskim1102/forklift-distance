@@ -121,6 +121,26 @@ async function loadAllLaneClasses(status: WeightsStatus): Promise<LaneClasses> {
 
 export default function CamerasPage({ onCalibrate }: Props) {
   const [cams, setCams] = useState<Cam[]>([]);
+  const [gpuDevice, setGpuDevice] = useState("");
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    async function refreshDevice() {
+      try {
+        const response = await fetch("/api/inference/config", { signal });
+        const device = response.ok ? (await response.json()).device : "";
+        if (!signal.aborted) setGpuDevice(device?.startsWith("GPU ") ? device : "");
+      } catch {
+        if (!signal.aborted) setGpuDevice("");
+      }
+    }
+    void refreshDevice();
+    const timer = window.setInterval(refreshDevice, 2000);
+    return () => {
+      controller.abort();
+      window.clearInterval(timer);
+    };
+  }, []);
   const [stats, setStats] = useState<Record<string, Stat>>({});
   // 실측 FPS — 그리드의 WhepPlayer 가 WebRTC getStats 로 올려주는 카메라별 디코딩 프레임레이트.
   const [fps, setFps] = useState<Record<string, number>>({});
@@ -461,6 +481,7 @@ export default function CamerasPage({ onCalibrate }: Props) {
             <circle cx="13.5" cy="18.5" r="1.8" />
           </svg>
           <h1>실시간 모니터</h1>
+          {gpuDevice && <small role="status">{gpuDevice}</small>}
         </div>
         <div className="topbar-right">
           <div className="sysbar" role="status">
